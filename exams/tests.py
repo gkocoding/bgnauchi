@@ -1,3 +1,4 @@
+from django.test import TestCase
 from django.contrib.auth.models import User
 from django.core.cache import cache
 from rest_framework.test import APITestCase
@@ -80,3 +81,91 @@ class ExamApiTests(APITestCase):
         codes = [self.client.post(url, {"answers": {}}, format="json").status_code for _ in range(61)]
         self.assertEqual(codes[:60], [200] * 60)
         self.assertEqual(codes[60], 429)
+
+
+class MonImportTests(TestCase):
+    """Тестове на МОН: свободни отговори и импорт на официалните файлове."""
+
+    def test_short_answer_ignores_spaces_case_and_units_listed(self):
+        from .models import Question
+        q = Question(question_type="short", correct_answer="212|212 м|212 метра")
+        self.assertTrue(q.check_answer("212"))
+        self.assertTrue(q.check_answer(" 212 М "))
+        self.assertFalse(q.check_answer("213"))
+        self.assertFalse(q.check_answer(""))
+        self.assertEqual(q.correct_display, "212")
+
+    def test_choice_answer_still_uses_letter(self):
+        from .models import Question
+        q = Question(question_type="choice", correct_option="b")
+        self.assertTrue(q.check_answer("b"))
+        self.assertFalse(q.check_answer("a"))
+
+    def test_import_loads_official_tests_and_replace_needs_yes(self):
+        import json, tempfile, os
+        from django.core.management import call_command
+        from django.core.management.base import CommandError
+        from .models import Exam
+        old_subject = Subject.objects.create(name="Стар")
+        Exam.objects.create(subject=old_subject, grade=7, title="Примерен тест")
+        data = {"title": "НВО 7. клас Математика", "subject": "Математика", "grade": 7, "year": 2025,
+                "source_url": "https://www.mon.bg/nfs/test.pdf", "questions": [
+                    {"number": "1", "type": "choice", "text": "2 + 2 = ?", "options": ["3", "4", "5", "6"], "answer": "б"},
+                    {"number": "20", "type": "short", "text": "5 . 3 = ?", "accepted": ["15"]}]}
+        fd, path = tempfile.mkstemp(suffix=".json")
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False)
+        with self.assertRaises(CommandError):
+            call_command("import_mon_exams", path, "--replace-all")
+        call_command("import_mon_exams", path, "--dry-run")
+        self.assertEqual(Exam.objects.count(), 1)
+        call_command("import_mon_exams", path, "--replace-all", "--yes")
+        self.assertFalse(Exam.objects.filter(title="Примерен тест").exists())
+        exam = Exam.objects.get(year=2025, grade=7)
+        self.assertEqual(exam.questions.get(number="20").correct_display, "15")
+        self.assertEqual(exam.questions.get(number="1").correct_option, "b")
+        os.remove(path)
+
+    def test_import_rejects_non_mon_source_and_grade_4(self):
+        import json, tempfile, os
+        from django.core.management import call_command
+        from django.core.management.base import CommandError
+        for bad in ({"source_url": "https://example.com/x.pdf", "grade": 7}, {"source_url": "https://www.mon.bg/x.pdf", "grade": 4}):
+            data = {"title": "x", "subject": "Математика", "year": 2025, "questions": [], **bad}
+            fd, path = tempfile.mkstemp(suffix=".json")
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(data, f)
+            with self.assertRaises(CommandError):
+                call_command("import_mon_exams", path)
+            os.remove(path)
+
+
+class MonFormatTests(APITestCase):
+    def setUp(self):
+        self.user = User.objects.create_user(username="uchenik", password="Parola-123456")
+        subject = Subject.objects.create(name="БЕЛ")
+        self.exam = Exam.objects.create(subject=subject, grade=7, title="НВО 7 БЕЛ")
+        self.choice = Question.objects.create(exam=self.exam, question_type="choice", text="?",
+                                              option_a="x", option_b="y", option_c="z", correct_option="c", points=2)
+        self.essay = Question.objects.create(exam=self.exam, question_type="essay", text="Напиши есе",
+                                             criteria="• теза", points=30)
+
+    def test_essay_is_not_auto_scored_and_choice_is(self):
+        self.client.force_authenticate(self.user)
+        res = self.client.post(f"/api/exams/{self.exam.id}/check/",
+                               {"answers": {str(self.choice.id): "c", str(self.essay.id): "дълъг текст"}}, format="json")
+        data = res.json()
+        self.assertEqual(data["score"], 1)
+        self.assertEqual(data["total"], 1)
+        self.assertEqual(data["max_points"], 2)
+        self.assertIsNone(data["is_correct"][str(self.essay.id)])
+        self.assertEqual(data["correct_answers"][str(self.essay.id)], "• теза")
+
+    def test_unsafe_svg_is_rejected(self):
+        from django.core.management.base import CommandError
+        from .management.commands.import_mon_exams import safe_svg
+        safe_svg('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><line x1="0" y1="0" x2="5" y2="5" stroke="#000"/></svg>', "t")
+        for bad in ('<svg><script>alert(1)</script></svg>', '<svg onload="x()"></svg>',
+                    '<svg><a href="https://x">a</a></svg>', '<svg><image href="x.png"/></svg>'):
+            with self.assertRaises(CommandError):
+                safe_svg(bad, "t")

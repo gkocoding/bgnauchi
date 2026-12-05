@@ -1,7 +1,7 @@
 from rest_framework import serializers
 from django.contrib.auth.models import User
 from django.contrib.auth.password_validation import validate_password
-from .models import Subject, Exam, Question, StudentAttempt
+from .models import Subject, Exam, Question, StudentAttempt, Passage
 
 
 class SubjectSerializer(serializers.ModelSerializer):
@@ -14,20 +14,27 @@ class QuestionSerializer(serializers.ModelSerializer):
     class Meta:
         model = Question
         fields = [
-            'id', 'text', 'image',
+            'id', 'number', 'question_type', 'passage', 'text', 'image', 'figure_svg', 'criteria',
             'option_a', 'option_b', 'option_c', 'option_d',
             'topic', 'points'
         ]
 
 
+class PassageSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = Passage
+        fields = ['id', 'title', 'text']
+
+
 class ExamSerializer(serializers.ModelSerializer):
     questions = QuestionSerializer(many=True, read_only=True)
+    passages = PassageSerializer(many=True, read_only=True)
     subject = SubjectSerializer(read_only=True)
     exam_label = serializers.CharField(read_only=True)
 
     class Meta:
         model = Exam
-        fields = ['id', 'title', 'grade', 'exam_type', 'exam_label', 'duration_minutes', 'subject', 'questions']
+        fields = ['id', 'title', 'grade', 'year', 'source_url', 'exam_type', 'exam_label', 'duration_minutes', 'subject', 'passages', 'questions']
 
 
 class ExamListSerializer(serializers.ModelSerializer):

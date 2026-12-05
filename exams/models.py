@@ -1,3 +1,5 @@
+import re
+
 from django.db import models
 from django.contrib.auth.models import User
 
@@ -20,6 +22,8 @@ class Exam(models.Model):
     title = models.CharField(max_length=255)
     exam_type = models.CharField(max_length=30, choices=EXAM_TYPES, default='nvo')
     duration_minutes = models.PositiveIntegerField(default=75, help_text="Време за решаване в минути")
+    year = models.PositiveIntegerField(null=True, blank=True, help_text="Година на изпита на МОН")
+    source_url = models.URLField(max_length=500, blank=True, default="", help_text="Официален източник (mon.bg)")
 
     @property
     def exam_label(self):
@@ -33,21 +37,86 @@ class Exam(models.Model):
         return f"{self.title} ({self.grade} клас)"
 
 
+def normalize_answer(value):
+    """Сравнява свободни отговори без значение от интервали, точки и главни букви."""
+    if value is None:
+        return ""
+    text = str(value).strip().lower().replace(",", ".")
+    return re.sub(r"[\s.]+", "", text)
+
+
+class Passage(models.Model):
+    """Текст за четене с разбиране, общ за няколко задачи от един тест."""
+    exam = models.ForeignKey(Exam, on_delete=models.CASCADE, related_name='passages')
+    key = models.CharField(max_length=20)
+    title = models.CharField(max_length=255, blank=True, default="")
+    text = models.TextField()
+
+    class Meta:
+        ordering = ['id']
+
+    def __str__(self):
+        return self.title or self.key
+
+
+AUTO_GRADED_TYPES = ('choice', 'short')
+
+
 class Question(models.Model):
+    QUESTION_TYPES = [
+        ('choice', 'Избираем отговор'),
+        ('short', 'Кратък свободен отговор'),
+        ('open', 'Разширен отговор (проверява се по модел)'),
+        ('essay', 'Есе / съчинение'),
+    ]
     exam = models.ForeignKey(Exam, on_delete=models.CASCADE, related_name='questions')
     text = models.TextField()
     image = models.ImageField(upload_to='', blank=True, null=True)
-    option_a = models.CharField(max_length=255)
-    option_b = models.CharField(max_length=255)
-    option_c = models.CharField(max_length=255)
-    option_d = models.CharField(max_length=255)
-    correct_option = models.CharField(max_length=1, choices=[('a', 'A'), ('b', 'B'), ('c', 'C'), ('d', 'D')])
+    question_type = models.CharField(max_length=10, choices=QUESTION_TYPES, default='choice')
+    passage = models.ForeignKey(Passage, on_delete=models.SET_NULL, null=True, blank=True, related_name='questions')
+    model_answer = models.TextField(blank=True, default="", help_text="Примерен отговор по ключа на МОН (за разширен отговор)")
+    criteria = models.TextField(blank=True, default="", help_text="Критерии на МОН за есе/съчинение")
+    figure_svg = models.TextField(blank=True, default="", help_text="Безопасен SVG чертеж (без скриптове)")
+    number = models.CharField(max_length=10, blank=True, default="", help_text="Номер на задачата в теста на МОН, напр. 17 или 25А")
+    option_a = models.CharField(max_length=255, blank=True, default="")
+    option_b = models.CharField(max_length=255, blank=True, default="")
+    option_c = models.CharField(max_length=255, blank=True, default="")
+    option_d = models.CharField(max_length=255, blank=True, default="")
+    correct_option = models.CharField(max_length=1, blank=True, default="",
+                                      choices=[('a', 'A'), ('b', 'B'), ('c', 'C'), ('d', 'D')])
+    correct_answer = models.CharField(max_length=255, blank=True, default="",
+                                      help_text="За свободен отговор: приети варианти, разделени с |")
 
     # Нови полета за аналитика, точки по МОН и обяснения стъпка по стъпка
     topic = models.CharField(max_length=120, blank=True, default="Общи задачи",
                              help_text="Напр. Алгебра, Геометрия, Пунктуация")
     points = models.FloatField(default=1.0, help_text="Точки по скалата на МОН за този въпрос")
     explanation = models.TextField(blank=True, default="", help_text="Решение стъпка по стъпка (поддържа LaTeX)")
+
+    class Meta:
+        ordering = ['id']
+
+    @property
+    def is_auto_graded(self):
+        return self.question_type in AUTO_GRADED_TYPES
+
+    @property
+    def correct_display(self):
+        if self.question_type in ('open', 'essay'):
+            return self.model_answer or self.criteria
+        if self.question_type == 'short':
+            return self.correct_answer.split('|')[0].strip()
+        return self.correct_option
+
+    def check_answer(self, submitted):
+        """Единствената проверка на отговор — ползва се от тестове, дуели, задания и задача на деня."""
+        if submitted is None or submitted == "" or not self.is_auto_graded:
+            return False
+        if self.question_type == 'short':
+            given = normalize_answer(submitted)[:100]
+            accepted = {normalize_answer(a) for a in self.correct_answer.split('|') if a.strip()}
+            return bool(given) and given in accepted
+        return str(submitted).strip().lower() == self.correct_option
 
     def __str__(self):
         return self.text[:50]
@@ -94,7 +163,7 @@ class QuestionResponse(models.Model):
     """Пази отговорите по въпроси за 'Поправи грешките си' и статистика по теми"""
     attempt = models.ForeignKey(StudentAttempt, on_delete=models.CASCADE, related_name='responses')
     question = models.ForeignKey(Question, on_delete=models.CASCADE, related_name='user_responses')
-    selected_option = models.CharField(max_length=1, blank=True, null=True)
+    selected_option = models.CharField(max_length=100, blank=True, null=True)
     is_correct = models.BooleanField(default=False)
 
 

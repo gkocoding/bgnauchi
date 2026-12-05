@@ -5,7 +5,7 @@ from rest_framework import viewsets, generics, permissions, status
 from rest_framework.decorators import action
 from rest_framework.response import Response
 from rest_framework.views import APIView
-from .models import Subject, Exam, Question, StudentAttempt, QuestionResponse
+from .models import Subject, Exam, Question, StudentAttempt, QuestionResponse, AUTO_GRADED_TYPES
 from .serializers import (
     SubjectSerializer,
     ExamSerializer,
@@ -34,7 +34,8 @@ class ExamViewSet(viewsets.ReadOnlyModelViewSet):
             queryset = queryset.annotate(question_count=Count('questions'))
         else:
             queryset = queryset.prefetch_related(
-                Prefetch('questions', queryset=Question.objects.order_by('id'))
+                Prefetch('questions', queryset=Question.objects.order_by('id')),
+                'passages',
             )
 
         grade = self.request.query_params.get('grade')
@@ -69,24 +70,29 @@ class ExamViewSet(viewsets.ReadOnlyModelViewSet):
             )
 
         questions = list(exam.questions.all())
-        total = len(questions)
+        total = sum(1 for q in questions if q.is_auto_graded)
         score = 0
         earned_points = 0.0
         max_points = 0.0
         correct_answers = {}
         explanations = {}
+        is_correct_map = {}
 
         for question in questions:
             qid = str(question.id)
-            correct_answers[qid] = question.correct_option
+            correct_answers[qid] = question.correct_display
             if question.explanation:
                 explanations[qid] = question.explanation
 
+            if not question.is_auto_graded:
+                is_correct_map[qid] = None
+                continue
             q_points = float(question.points or 1.0)
             max_points += q_points
 
             submitted = answers.get(qid)
-            if submitted == question.correct_option:
+            is_correct_map[qid] = question.check_answer(submitted)
+            if is_correct_map[qid]:
                 score += 1
                 earned_points += q_points
 
@@ -106,10 +112,11 @@ class ExamViewSet(viewsets.ReadOnlyModelViewSet):
             QuestionResponse(
                 attempt=attempt,
                 question=q,
-                selected_option=answers.get(str(q.id)),
-                is_correct=(answers.get(str(q.id)) == q.correct_option),
+                selected_option=(None if answers.get(str(q.id)) is None else str(answers.get(str(q.id)))[:100]),
+                is_correct=(q.check_answer(answers.get(str(q.id)))),
             )
             for q in questions
+            if q.is_auto_graded
         ]
         QuestionResponse.objects.bulk_create(responses_to_create)
 
@@ -121,6 +128,7 @@ class ExamViewSet(viewsets.ReadOnlyModelViewSet):
             'mon_grade': attempt.mon_grade,
             'correct_answers': correct_answers,
             'explanations': explanations,
+            'is_correct': is_correct_map,
         })
 
 
@@ -219,7 +227,7 @@ class MistakeRepairExamView(APIView):
     def get(self, request):
         wrong_responses = (
             QuestionResponse.objects
-            .filter(attempt__user=request.user, is_correct=False)
+            .filter(attempt__user=request.user, is_correct=False, question__question_type__in=AUTO_GRADED_TYPES)
             .select_related('question')
             .order_by('-attempt__completed_at')
         )
@@ -248,7 +256,7 @@ class MistakeRepairExamView(APIView):
             return Response({'detail': 'Невалидни отговори.'}, status=status.HTTP_400_BAD_REQUEST)
 
         q_ids = [int(k) for k in answers.keys() if str(k).isdigit()]
-        questions = list(Question.objects.filter(id__in=q_ids))
+        questions = list(Question.objects.filter(id__in=q_ids, question_type__in=AUTO_GRADED_TYPES))
         total = len(questions)
         score = 0
         earned_points = 0.0
@@ -258,12 +266,12 @@ class MistakeRepairExamView(APIView):
 
         for q in questions:
             qid = str(q.id)
-            correct_answers[qid] = q.correct_option
+            correct_answers[qid] = q.correct_display
             if q.explanation:
                 explanations[qid] = q.explanation
             pts = float(q.points or 1.0)
             max_points += pts
-            if answers.get(qid) == q.correct_option:
+            if q.check_answer(answers.get(qid)):
                 score += 1
                 earned_points += pts
 
@@ -347,12 +355,13 @@ class DailyChallengeView(APIView):
     permission_classes = [permissions.AllowAny]
 
     def get(self, request):
-        q_count = Question.objects.count()
+        daily_qs = Question.objects.filter(question_type='choice')
+        q_count = daily_qs.count()
         if q_count == 0:
             return Response({'question': None})
         today_str = timezone.now().date().isoformat()
         idx = int(hashlib.md5(today_str.encode()).hexdigest(), 16) % q_count
-        question = Question.objects.select_related('exam').all()[idx]
+        question = daily_qs.select_related('exam').order_by('id')[idx]
         return Response({
             'date': today_str,
             'grade': question.exam.grade,
@@ -366,8 +375,8 @@ class DailyChallengeView(APIView):
         if not question:
             return Response({'detail': 'Въпросът не е намерен.'}, status=status.HTTP_404_NOT_FOUND)
         return Response({
-            'is_correct': answer == question.correct_option,
-            'correct_option': question.correct_option,
+            'is_correct': question.check_answer(answer),
+            'correct_option': question.correct_display,
             'explanation': question.explanation,
         })
 
@@ -399,9 +408,9 @@ class DuelView(APIView):
         # Ако няма код — създаваме нов дуел с 5 случайни въпроса за избрания клас
         if not code:
             grade = int(request.data.get('grade', 7))
-            qs = list(Question.objects.filter(exam__grade=grade).order_by('?')[:5])
+            qs = list(Question.objects.filter(exam__grade=grade, question_type='choice').order_by('?')[:5])
             if not qs:
-                qs = list(Question.objects.order_by('?')[:5])
+                qs = list(Question.objects.filter(question_type='choice').order_by('?')[:5])
             duel = DuelMatch.objects.create(creator=request.user, grade=grade)
             duel.questions.set(qs)
             return Response({'code': duel.code})
@@ -413,7 +422,7 @@ class DuelView(APIView):
 
         answers = request.data.get('answers', {})
         duration = int(request.data.get('duration_seconds', 0) or 0)
-        score = sum(1 for q in duel.questions.all() if answers.get(str(q.id)) == q.correct_option)
+        score = sum(1 for q in duel.questions.all() if q.check_answer(answers.get(str(q.id))))
 
         if request.user == duel.creator and duel.creator_score is None:
             duel.creator_score = score
@@ -468,12 +477,12 @@ class TeacherDashboardView(APIView):
         topic = request.data.get('topic', '')
         count = min(40, max(1, int(request.data.get('count', 10))))
 
-        qs = Question.objects.filter(exam__grade=grade)
+        qs = Question.objects.filter(exam__grade=grade, question_type__in=AUTO_GRADED_TYPES)
         if topic:
             qs = qs.filter(topic=topic)
         selected_qs = list(qs.order_by('?')[:count])
         if not selected_qs:
-            selected_qs = list(Question.objects.order_by('?')[:count])
+            selected_qs = list(Question.objects.filter(question_type__in=AUTO_GRADED_TYPES).order_by('?')[:count])
 
         assignment = TeacherAssignment.objects.create(
             teacher=request.user,
@@ -540,10 +549,10 @@ class HomeworkPlayView(APIView):
 
         for q in questions:
             qid = str(q.id)
-            correct_answers[qid] = q.correct_option
+            correct_answers[qid] = q.correct_display
             if q.explanation:
                 explanations[qid] = q.explanation
-            if answers.get(qid) == q.correct_option:
+            if q.check_answer(answers.get(qid)):
                 score += 1
 
         # Записваме или обновяваме резултата в таблицата на учителя
