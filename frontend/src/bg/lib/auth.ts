@@ -84,6 +84,9 @@ export async function login(username: string, password: string): Promise<AuthRes
         });
 
         if (!res.ok) {
+            if (res.status >= 500) {
+                return { success: false, error: "Сървърът не отговаря в момента. Опитай пак след малко." };
+            }
             return { success: false, error: "Грешно потребителско име или парола." };
         }
 

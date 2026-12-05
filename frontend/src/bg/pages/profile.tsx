@@ -93,8 +93,12 @@ export default function ProfilePage() {
 
     Promise.all([apiFetch("/api/attempts/"), apiFetch("/api/analytics/")])
       .then(async ([attRes, anaRes]) => {
-        if (!attRes.ok) {
+        if (attRes.status === 401) {
           router.push("/login");
+          return;
+        }
+        if (!attRes.ok) {
+          setLoading(false);
           return;
         }
         const attData = await attRes.json();
